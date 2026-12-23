@@ -1,25 +1,18 @@
-# Simpan di .github/workflows/discord.yml pada branch utama repo milikmu.
-# Adaptasi auto.py dari https://github.com/xRiddin/Discord-Auto-message
-# Khusus notifikasi proyek di channel server yang mengizinkan bot.
+# Ganti isi .github/workflows/discord.yml pada branch utama. Gunakan satu workflow saja.
+# Adaptasi https://github.com/xRiddin/Discord-Auto-message untuk pemberitahuan proyek.
+# Simpan token akun bot di Settings > Secrets and variables > Actions > Secrets
+# sebagai DISCORD_TOKEN. Jangan masukkan token ke file atau ke Variables.
 #
-# Settings > Secrets and variables > Actions
-#   Secrets    | DISCORD_TOKEN  token Bot dari Discord Developer Portal
-#   Variables  | BOT_ID         ID akun bot tujuan (Copy User ID pada bot)
-#              | CHANNEL_ID     ID channel teks (Copy Channel ID)
-#              | MESSAGE        teks pengumuman, atau @messages.txt untuk rotasi
-#              | AUTO_SEND      isi true setelah pengecekan berhasil
+# Jalankan Actions > Discord Auto Send > Run workflow pada branch utama.
+# Pilih cek untuk memeriksa bot dan channel tanpa mengirim, lalu kirim untuk tes sekali.
+# Jika ada error, baca Annotations di halaman Summary dan mulai Run workflow baru.
+# Tombol Re-run jobs dilewati untuk mengurangi risiko pesan ganda.
 #
-# Contoh MESSAGE
-#   Rilis terbaru {repo} bisa dilihat di https://github.com/{repo}/releases
-# Untuk rotasi, ganti isi messages.txt di akar repo dengan pengumumanmu,
-# satu baris per pesan. Baris kosong dilewati. Jangan gunakan teks bawaan fork.
-#
-# Actions > Discord Auto Send > Run workflow
-#   cek    memeriksa bot dan channel tanpa mengirim
-#   kirim  mengirim satu pesan meskipun AUTO_SEND masih false
-# Hentikan jadwal lama di Cloudflare sebelum mengaktifkan AUTO_SEND.
-# Menghapus AUTO_SEND atau mengisinya dengan false menghentikan jadwal berikutnya.
-# Jangan masukkan token ke kode, info.txt, kolom Variables, atau isi pesan.
+# Jadwal mengikuti Variables > AUTO_SEND. Isi false atau kosong untuk menghentikannya.
+# Isi true hanya setelah tes berhasil dan jadwal lain untuk channel ini dimatikan.
+# Gunakan pengiriman berulang hanya untuk pemberitahuan proyek yang diizinkan.
+# ID dan pesan di bawah terlihat publik jika repo publik. Gunakan tanda kutip untuk ID.
+# Untuk rotasi, ubah MESSAGE di sini menjadi '@messages.txt' dan gunakan teksmu sendiri.
 
 name: Discord Auto Send
 
@@ -54,9 +47,13 @@ jobs:
        (github.event_name == 'schedule' && vars.AUTO_SEND == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
+    env:
+      BOT_ID: '989059159834132500'
+      CHANNEL_ID: '1322777158778617867'
+      MESSAGE: 'tes123'
     steps:
       - name: Baca hanya messages.txt jika rotasi dipilih
-        if: vars.MESSAGE == '@messages.txt'
+        if: env.MESSAGE == '@messages.txt'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -68,9 +65,6 @@ jobs:
         shell: python3 -I {0}
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-          BOT_ID: ${{ vars.BOT_ID }}
-          CHANNEL_ID: ${{ vars.CHANNEL_ID }}
-          MESSAGE: ${{ vars.MESSAGE }}
           MODE: ${{ inputs.mode }}
           AUTO_SEND: ${{ vars.AUTO_SEND }}
         run: |
@@ -86,7 +80,9 @@ jobs:
               return os.environ.get(name, "").strip()
 
           def stop(reason):
-              raise SystemExit("Gagal. " + reason)
+              # Hanya pesan diagnosis buatan skrip. Jangan tampilkan respons mentah.
+              print(f"::error title=Discord Auto Send::{reason}", flush=True)
+              raise SystemExit(1)
 
           def snowflake(value):
               return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value)
@@ -125,14 +121,19 @@ jobs:
                   conn.request(method, "/api/v10" + path, body=body, headers=headers)
                   reply = conn.getresponse()
                   if not 200 <= reply.status < 300:
+                      operation = ("mengirim pesan" if method == "POST" else
+                                   "memeriksa token bot" if path == "/users/@me" else
+                                   "mengakses channel")
                       hints = {
                           400: "Periksa isi dan panjang pesan.",
                           401: "Perbarui DISCORD_TOKEN di Secrets dengan token bot yang benar.",
-                          403: "Cek akses bot, View Channel dan Send Messages.",
+                          403: ("Discord menolak pemeriksaan identitas bot. Periksa token dan akses API."
+                                        if path == "/users/@me" else
+                                        "Pastikan bot ada di server dan punya izin View Channel serta Send Messages."),
                           404: "Periksa CHANNEL_ID dan keanggotaan bot di server itu.",
                           429: "Batas laju Discord tercapai. Tidak ada percobaan ulang otomatis.",
                       }
-                      stop(f"Discord HTTP {reply.status}. " + hints.get(reply.status, "Cek Discord sebelum mencoba lagi."))
+                      stop(f"Discord HTTP {reply.status} saat {operation}. " + hints.get(reply.status, "Cek Discord sebelum mencoba lagi."))
                   data = json.loads(reply.read())
                   if not isinstance(data, dict):
                       stop("Respons Discord tidak sesuai. Cek channel sebelum mencoba lagi.")
@@ -152,6 +153,8 @@ jobs:
 
           token = re.sub(r"^Bot\s+", "", env("DISCORD_TOKEN"), flags=re.I)
           bot_id, channel_id = env("BOT_ID"), env("CHANNEL_ID")
+          if not token:
+              stop("DISCORD_TOKEN kosong. Periksa Repository secrets di Settings > Secrets and variables > Actions.")
           if not re.fullmatch(r"[A-Za-z0-9._-]+", token):
               stop("Cek format DISCORD_TOKEN di Secrets. Gunakan token bot saja.")
           if not snowflake(bot_id) or not snowflake(channel_id):
@@ -162,14 +165,15 @@ jobs:
 
           me = discord("/users/@me")
           if me.get("bot") is not True or me.get("id") != bot_id:
-              stop("Token tidak cocok dengan BOT_ID. Pesan dibatalkan.")
+              stop("Token tidak cocok dengan BOT_ID. Gunakan token bot yang dipilih. Pesan dibatalkan.")
           channel = discord(f"/channels/{channel_id}")
           if (channel.get("id") != channel_id or not snowflake(channel.get("guild_id"))
                   or channel.get("type") not in (0, 5)):
               stop("Pilih channel teks atau pengumuman di server Discord.")
 
           # Tampilkan ID terverifikasi. Jangan menulis token atau isi pesan ke log.
-          summary = [f"Bot `{bot_id}` · Channel `{channel_id}`"]
+          schedule = "aktif" if env("AUTO_SEND").lower() == "true" else "nonaktif"
+          summary = [f"Bot `{bot_id}` · Channel `{channel_id}`", f"Jadwal 30 menit **{schedule}**."]
           print("ID bot cocok. Channel bisa diakses.")
           if mode == "cek":
               summary.append("Pengecekan selesai tanpa mengirim. Hak kirim diuji lewat mode **kirim**.")
