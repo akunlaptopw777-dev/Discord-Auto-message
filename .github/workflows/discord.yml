@@ -17,6 +17,10 @@
 name: Discord Auto Send
 
 'on':
+  # Uji akses setelah workflow diperbarui. Push tidak pernah mengirim pesan.
+  push:
+    branches: [main]
+    paths: ['.github/workflows/discord.yml']
   schedule:
     - cron: '7,37 * * * *'  # Setiap jam pada menit 07 dan 37, bisa terlambat.
   workflow_dispatch:
@@ -43,7 +47,7 @@ jobs:
       github.ref_type == 'branch' &&
       github.ref_name == github.event.repository.default_branch &&
       github.run_attempt == '1' &&
-      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'schedule' && vars.AUTO_SEND == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -144,7 +148,9 @@ jobs:
                   conn.close()
 
           event = env("GITHUB_EVENT_NAME")
-          if event == "schedule" and env("AUTO_SEND").lower() == "true":
+          if event == "push":
+              mode = "cek"
+          elif event == "schedule" and env("AUTO_SEND").lower() == "true":
               mode = "kirim"
           elif event == "workflow_dispatch" and env("MODE") in ("cek", "kirim"):
               mode = env("MODE")
