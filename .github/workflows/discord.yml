@@ -6,7 +6,7 @@
 # Jalankan Actions > Discord Auto Send > Run workflow pada branch utama.
 # Pilih cek untuk memeriksa bot dan channel tanpa mengirim, lalu kirim untuk tes sekali.
 # Jika ada error, baca Annotations di halaman Summary dan mulai Run workflow baru.
-# Tombol Re-run jobs dilewati untuk mengurangi risiko pesan ganda.
+# Re-run jobs hanya mengulang pemeriksaan. Untuk mengirim, pilih Run workflow baru.
 #
 # Jadwal mengikuti Variables > AUTO_SEND. Isi false atau kosong untuk menghentikannya.
 # Isi true hanya setelah tes berhasil dan jadwal lain untuk channel ini dimatikan.
@@ -46,7 +46,7 @@ jobs:
     if: >-
       github.ref_type == 'branch' &&
       github.ref_name == github.event.repository.default_branch &&
-      github.run_attempt == '1' &&
+      (github.run_attempt == '1' || github.event_name == 'push' || inputs.mode == 'cek') &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'schedule' && vars.AUTO_SEND == 'true'))
     runs-on: ubuntu-latest
@@ -112,6 +112,16 @@ jobs:
                   stop("Isi MESSAGE dengan 1–2.000 karakter. Sebagian emoji dihitung dua.")
               return text
 
+          def invalid_token_hint():
+              # Jangan sertakan nilai secret, potongan token, atau respons mentah.
+              if token.isdecimal():
+                  return "DISCORD_TOKEN terlihat seperti ID. Salin token dari menu Bot di Discord Developer Portal."
+              if re.fullmatch(r"[0-9a-fA-F]{64}", token):
+                  return "DISCORD_TOKEN menyerupai Public Key. Salin token dari menu Bot di Discord Developer Portal."
+              if token.count(".") != 2:
+                  return "Format DISCORD_TOKEN tidak lazim. Salin token lengkap dari Bot, bukan Client Secret atau Public Key."
+              return "Perbarui DISCORD_TOKEN di Repository secrets dengan token terakhir dari menu Bot. Token sebelumnya mungkin sudah tidak berlaku."
+
           def discord(path, payload=None):
               conn = HTTPSConnection("discord.com", timeout=15)
               headers = {
@@ -128,9 +138,10 @@ jobs:
                       operation = ("mengirim pesan" if method == "POST" else
                                    "memeriksa token bot" if path == "/users/@me" else
                                    "mengakses channel")
+                      if reply.status == 401:
+                          stop(f"Discord HTTP 401 saat {operation}. " + invalid_token_hint())
                       hints = {
                           400: "Periksa isi dan panjang pesan.",
-                          401: "Perbarui DISCORD_TOKEN di Secrets dengan token bot yang benar.",
                           403: ("Discord menolak pemeriksaan identitas bot. Periksa token dan akses API."
                                         if path == "/users/@me" else
                                         "Pastikan bot ada di server dan punya izin View Channel serta Send Messages."),
