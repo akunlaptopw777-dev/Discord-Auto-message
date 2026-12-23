@@ -1,0 +1,216 @@
+# Simpan di .github/workflows/discord.yml pada branch utama repo milikmu.
+# Adaptasi auto.py dari https://github.com/xRiddin/Discord-Auto-message
+# Khusus notifikasi proyek di channel server yang mengizinkan bot.
+#
+# Settings > Secrets and variables > Actions
+#   Secrets    | DISCORD_TOKEN  token Bot dari Discord Developer Portal
+#   Variables  | BOT_ID         ID akun bot tujuan (Copy User ID pada bot)
+#              | CHANNEL_ID     ID channel teks (Copy Channel ID)
+#              | MESSAGE        teks pengumuman, atau @messages.txt untuk rotasi
+#              | AUTO_SEND      isi true setelah pengecekan berhasil
+#
+# Contoh MESSAGE
+#   Rilis terbaru {repo} bisa dilihat di https://github.com/{repo}/releases
+# Untuk rotasi, ganti isi messages.txt di akar repo dengan pengumumanmu,
+# satu baris per pesan. Baris kosong dilewati. Jangan gunakan teks bawaan fork.
+#
+# Actions > Discord Auto Send > Run workflow
+#   cek    memeriksa bot dan channel tanpa mengirim
+#   kirim  mengirim satu pesan meskipun AUTO_SEND masih false
+# Hentikan jadwal lama di Cloudflare sebelum mengaktifkan AUTO_SEND.
+# Menghapus AUTO_SEND atau mengisinya dengan false menghentikan jadwal berikutnya.
+# Jangan masukkan token ke kode, info.txt, kolom Variables, atau isi pesan.
+
+name: Discord Auto Send
+
+'on':
+  schedule:
+    - cron: '7,37 * * * *'  # Setiap jam pada menit 07 dan 37, bisa terlambat.
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Pilih cek untuk verifikasi atau kirim untuk satu pesan nyata'
+        type: choice
+        required: true
+        default: cek
+        options:
+          - cek
+          - kirim
+
+permissions:
+  contents: read
+
+concurrency:
+  group: discord-auto-send
+  cancel-in-progress: false
+
+jobs:
+  discord:
+    if: >-
+      github.ref_type == 'branch' &&
+      github.ref_name == github.event.repository.default_branch &&
+      github.run_attempt == '1' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'schedule' && vars.AUTO_SEND == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Baca hanya messages.txt jika rotasi dipilih
+        if: vars.MESSAGE == '@messages.txt'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /messages.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Periksa bot dan jalankan mode yang dipilih
+        shell: python3 -I {0}
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          BOT_ID: ${{ vars.BOT_ID }}
+          CHANNEL_ID: ${{ vars.CHANNEL_ID }}
+          MESSAGE: ${{ vars.MESSAGE }}
+          MODE: ${{ inputs.mode }}
+          AUTO_SEND: ${{ vars.AUTO_SEND }}
+        run: |
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          from http.client import HTTPSConnection, HTTPException
+          from pathlib import Path
+
+          def env(name):
+              return os.environ.get(name, "").strip()
+
+          def stop(reason):
+              raise SystemExit("Gagal. " + reason)
+
+          def snowflake(value):
+              return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value)
+
+          def select_message():
+              text = env("MESSAGE")
+              if text.lower() == "@messages.txt":
+                  path = Path("messages.txt")
+                  if path.is_symlink() or not path.is_file() or path.stat().st_size > 1_000_000:
+                      stop("Sediakan messages.txt biasa di akar repo, maksimal 1 MB.")
+                  try:
+                      lines = path.read_text(encoding="utf-8-sig").splitlines()
+                  except (OSError, UnicodeError):
+                      stop("Simpan messages.txt sebagai teks UTF-8.")
+                  messages = [line.strip() for line in lines if line.strip()]
+                  if not messages:
+                      stop("Isi messages.txt dengan satu pengumuman per baris.")
+                  # Posisi dihitung dari waktu, tanpa menyimpan atau menulis state di repo.
+                  text = messages[int(time.time() // 1800) % len(messages)]
+              text = text.replace("{repo}", env("GITHUB_REPOSITORY"))
+              text = text.replace("{commit}", env("GITHUB_SHA")[:7])
+              if not text or len(text.encode("utf-16-le")) > 4000:
+                  stop("Isi MESSAGE dengan 1–2.000 karakter. Sebagian emoji dihitung dua.")
+              return text
+
+          def discord(path, payload=None):
+              conn = HTTPSConnection("discord.com", timeout=15)
+              headers = {
+                  "Authorization": "Bot " + token,
+                  "User-Agent": f"DiscordBot (https://github.com/{env('GITHUB_REPOSITORY')}, 1.0)",
+                  "Content-Type": "application/json",
+              }
+              method = "GET" if payload is None else "POST"
+              body = None if payload is None else json.dumps(payload).encode()
+              try:
+                  conn.request(method, "/api/v10" + path, body=body, headers=headers)
+                  reply = conn.getresponse()
+                  if not 200 <= reply.status < 300:
+                      hints = {
+                          400: "Periksa isi dan panjang pesan.",
+                          401: "Perbarui DISCORD_TOKEN di Secrets dengan token bot yang benar.",
+                          403: "Cek akses bot, View Channel dan Send Messages.",
+                          404: "Periksa CHANNEL_ID dan keanggotaan bot di server itu.",
+                          429: "Batas laju Discord tercapai. Tidak ada percobaan ulang otomatis.",
+                      }
+                      stop(f"Discord HTTP {reply.status}. " + hints.get(reply.status, "Cek Discord sebelum mencoba lagi."))
+                  data = json.loads(reply.read())
+                  if not isinstance(data, dict):
+                      stop("Respons Discord tidak sesuai. Cek channel sebelum mencoba lagi.")
+                  return data
+              except (OSError, HTTPException, ValueError):
+                  stop("Respons Discord tidak dapat dipastikan. Cek channel sebelum mencoba lagi.")
+              finally:
+                  conn.close()
+
+          event = env("GITHUB_EVENT_NAME")
+          if event == "schedule" and env("AUTO_SEND").lower() == "true":
+              mode = "kirim"
+          elif event == "workflow_dispatch" and env("MODE") in ("cek", "kirim"):
+              mode = env("MODE")
+          else:
+              stop("Jadwal belum aktif atau mode tidak dikenal.")
+
+          token = re.sub(r"^Bot\s+", "", env("DISCORD_TOKEN"), flags=re.I)
+          bot_id, channel_id = env("BOT_ID"), env("CHANNEL_ID")
+          if not re.fullmatch(r"[A-Za-z0-9._-]+", token):
+              stop("Cek format DISCORD_TOKEN di Secrets. Gunakan token bot saja.")
+          if not snowflake(bot_id) or not snowflake(channel_id):
+              stop("BOT_ID dan CHANNEL_ID harus berupa ID angka.")
+          message = select_message()
+          if token in message:
+              stop("Isi pesan memuat token. Hapus dan segera reset token bot.")
+
+          me = discord("/users/@me")
+          if me.get("bot") is not True or me.get("id") != bot_id:
+              stop("Token tidak cocok dengan BOT_ID. Pesan dibatalkan.")
+          channel = discord(f"/channels/{channel_id}")
+          if (channel.get("id") != channel_id or not snowflake(channel.get("guild_id"))
+                  or channel.get("type") not in (0, 5)):
+              stop("Pilih channel teks atau pengumuman di server Discord.")
+
+          # Tampilkan ID terverifikasi. Jangan menulis token atau isi pesan ke log.
+          summary = [f"Bot `{bot_id}` · Channel `{channel_id}`"]
+          print("ID bot cocok. Channel bisa diakses.")
+          if mode == "cek":
+              summary.append("Pengecekan selesai tanpa mengirim. Hak kirim diuji lewat mode **kirim**.")
+          else:
+              # Discord memeriksa nonce yang sama dari bot yang sama selama beberapa menit.
+              key = (channel_id + "/" + message).encode()
+              result = discord(f"/channels/{channel_id}/messages", {
+                  "content": message,
+                  "allowed_mentions": {"parse": []},
+                  "flags": 4096,
+                  "nonce": hashlib.sha256(key).hexdigest()[:24],
+                  "enforce_nonce": True,
+              })
+              message_id = result.get("id")
+              if (not snowflake(message_id) or result.get("channel_id") != channel_id
+                      or (result.get("author") or {}).get("id") != bot_id):
+                  stop("Konfirmasi pesan tidak lengkap. Cek channel sebelum mengirim ulang.")
+              link = f"https://discord.com/channels/{channel['guild_id']}/{channel_id}/{message_id}"
+              summary.append(f"Discord mengonfirmasi pesan. [Buka pesan]({link})")
+              print("Pesan terkonfirmasi.")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
+              report.write("\n\n".join(summary) + "\n")
+
+# MIT License
+# Copyright (c) 2023 Cosmic Rider
+
+# Permission is hereby granted, free of charge, to any person obtaining a copy of
+# this software and associated documentation files (the "Software"), to deal in
+# the Software without restriction, including without limitation the rights to
+# use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+# of the Software, and to permit persons to whom the Software is furnished to do
+# so, subject to the following conditions:
+
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
