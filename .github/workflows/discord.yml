@@ -1,237 +1,48 @@
-# Ganti isi .github/workflows/discord.yml pada branch utama. Gunakan satu workflow saja.
-# Adaptasi https://github.com/xRiddin/Discord-Auto-message untuk pemberitahuan proyek.
-# Simpan token akun bot di Settings > Secrets and variables > Actions > Secrets
-# sebagai DISCORD_TOKEN. Jangan masukkan token ke file atau ke Variables.
-#
-# Jalankan Actions > Discord Auto Send > Run workflow pada branch utama.
-# Pilih cek untuk memeriksa bot dan channel tanpa mengirim, lalu kirim untuk tes sekali.
-# Jika ada error, baca Annotations di halaman Summary dan mulai Run workflow baru.
-# Re-run jobs hanya mengulang pemeriksaan. Untuk mengirim, pilih Run workflow baru.
-#
-# Jadwal mengikuti Variables > AUTO_SEND. Isi false atau kosong untuk menghentikannya.
-# Isi true hanya setelah tes berhasil dan jadwal lain untuk channel ini dimatikan.
-# Gunakan pengiriman berulang hanya untuk pemberitahuan proyek yang diizinkan.
-# ID dan pesan di bawah terlihat publik jika repo publik. Gunakan tanda kutip untuk ID.
-# Untuk rotasi, ubah MESSAGE di sini menjadi '@messages.txt' dan gunakan teksmu sendiri.
+import os, json, time, discord
+from discord import app_commands
+from discord.ext import tasks
 
-name: Discord Auto Send
+CONFIG = "config.json"
 
-'on':
-  # Uji akses setelah workflow diperbarui. Push tidak pernah mengirim pesan.
-  push:
-    branches: [main]
-    paths: ['.github/workflows/discord.yml']
-  schedule:
-    - cron: '7,37 * * * *'  # Setiap jam pada menit 07 dan 37, bisa terlambat.
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: 'Pilih cek untuk verifikasi atau kirim untuk satu pesan nyata'
-        type: choice
-        required: true
-        default: cek
-        options:
-          - cek
-          - kirim
+def load():
+    try:
+        with open(CONFIG) as f: return json.load(f)
+    except FileNotFoundError:
+        return {"channel_id": "1322777158778617867", "message": "halo", "minutes": 10}
 
-permissions:
-  contents: read
+def save():
+    with open(CONFIG, "w") as f: json.dump(cfg, f, indent=2)
 
-concurrency:
-  group: discord-auto-send
-  cancel-in-progress: false
+cfg = load()
+last = 0.0
+client = discord.Client(intents=discord.Intents.default())
+tree = app_commands.CommandTree(client)
 
-jobs:
-  discord:
-    if: >-
-      github.ref_type == 'branch' &&
-      github.ref_name == github.event.repository.default_branch &&
-      (github.run_attempt == '1' || github.event_name == 'push' || inputs.mode == 'cek') &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'schedule' && vars.AUTO_SEND == 'true'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    env:
-      BOT_ID: '989059159834132500'
-      CHANNEL_ID: '1322777158778617867'
-      MESSAGE: 'tes123'
-    steps:
-      - name: Baca hanya messages.txt jika rotasi dipilih
-        if: env.MESSAGE == '@messages.txt'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            /messages.txt
-          sparse-checkout-cone-mode: false
+@tree.command(name="set", description="ubah setting")
+@app_commands.describe(key="channel_id | message | minutes", value="nilai baru")
+async def set_cmd(itx: discord.Interaction, key: str, value: str):
+    if key not in ("channel_id", "message", "minutes"):
+        return await itx.response.send_message("key: channel_id / message / minutes", ephemeral=True)
+    cfg[key] = int(value) if key == "minutes" else value
+    save()
+    await itx.response.send_message(f"`{key}` = `{cfg[key]}`", ephemeral=True)
 
-      - name: Periksa bot dan jalankan mode yang dipilih
-        shell: python3 -I {0}
-        env:
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-          MODE: ${{ inputs.mode }}
-          AUTO_SEND: ${{ vars.AUTO_SEND }}
-        run: |
-          import hashlib
-          import json
-          import os
-          import re
-          import time
-          from http.client import HTTPSConnection, HTTPException
-          from pathlib import Path
+@tree.command(name="show", description="lihat setting sekarang")
+async def show(itx: discord.Interaction):
+    await itx.response.send_message(f"```json\n{json.dumps(cfg, indent=2)}\n```", ephemeral=True)
 
-          def env(name):
-              return os.environ.get(name, "").strip()
+@tasks.loop(seconds=10)
+async def ticker():
+    global last
+    if cfg["minutes"] <= 0 or time.time() - last < cfg["minutes"] * 60: return
+    last = time.time()
+    ch = client.get_channel(int(cfg["channel_id"]))
+    if ch: await ch.send(cfg["message"])
 
-          def stop(reason):
-              # Hanya pesan diagnosis buatan skrip. Jangan tampilkan respons mentah.
-              print(f"::error title=Discord Auto Send::{reason}", flush=True)
-              raise SystemExit(1)
+@client.event
+async def on_ready():
+    await tree.sync()
+    if not ticker.is_running(): ticker.start()
+    print(f"login: {client.user}")
 
-          def snowflake(value):
-              return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value)
-
-          def select_message():
-              text = env("MESSAGE")
-              if text.lower() == "@messages.txt":
-                  path = Path("messages.txt")
-                  if path.is_symlink() or not path.is_file() or path.stat().st_size > 1_000_000:
-                      stop("Sediakan messages.txt biasa di akar repo, maksimal 1 MB.")
-                  try:
-                      lines = path.read_text(encoding="utf-8-sig").splitlines()
-                  except (OSError, UnicodeError):
-                      stop("Simpan messages.txt sebagai teks UTF-8.")
-                  messages = [line.strip() for line in lines if line.strip()]
-                  if not messages:
-                      stop("Isi messages.txt dengan satu pengumuman per baris.")
-                  # Posisi dihitung dari waktu, tanpa menyimpan atau menulis state di repo.
-                  text = messages[int(time.time() // 1800) % len(messages)]
-              text = text.replace("{repo}", env("GITHUB_REPOSITORY"))
-              text = text.replace("{commit}", env("GITHUB_SHA")[:7])
-              if not text or len(text.encode("utf-16-le")) > 4000:
-                  stop("Isi MESSAGE dengan 1–2.000 karakter. Sebagian emoji dihitung dua.")
-              return text
-
-          def invalid_token_hint():
-              # Jangan sertakan nilai secret, potongan token, atau respons mentah.
-              if token.isdecimal():
-                  return "DISCORD_TOKEN terlihat seperti ID. Salin token dari menu Bot di Discord Developer Portal."
-              if re.fullmatch(r"[0-9a-fA-F]{64}", token):
-                  return "DISCORD_TOKEN menyerupai Public Key. Salin token dari menu Bot di Discord Developer Portal."
-              if token.count(".") != 2:
-                  return "Format DISCORD_TOKEN tidak lazim. Salin token lengkap dari Bot, bukan Client Secret atau Public Key."
-              return "Perbarui DISCORD_TOKEN di Repository secrets dengan token terakhir dari menu Bot. Token sebelumnya mungkin sudah tidak berlaku."
-
-          def discord(path, payload=None):
-              conn = HTTPSConnection("discord.com", timeout=15)
-              headers = {
-                  "Authorization": "Bot " + token,
-                  "User-Agent": f"DiscordBot (https://github.com/{env('GITHUB_REPOSITORY')}, 1.0)",
-                  "Content-Type": "application/json",
-              }
-              method = "GET" if payload is None else "POST"
-              body = None if payload is None else json.dumps(payload).encode()
-              try:
-                  conn.request(method, "/api/v10" + path, body=body, headers=headers)
-                  reply = conn.getresponse()
-                  if not 200 <= reply.status < 300:
-                      operation = ("mengirim pesan" if method == "POST" else
-                                   "memeriksa token bot" if path == "/users/@me" else
-                                   "mengakses channel")
-                      if reply.status == 401:
-                          stop(f"Discord HTTP 401 saat {operation}. " + invalid_token_hint())
-                      hints = {
-                          400: "Periksa isi dan panjang pesan.",
-                          403: ("Discord menolak pemeriksaan identitas bot. Periksa token dan akses API."
-                                        if path == "/users/@me" else
-                                        "Pastikan bot ada di server dan punya izin View Channel serta Send Messages."),
-                          404: "Periksa CHANNEL_ID dan keanggotaan bot di server itu.",
-                          429: "Batas laju Discord tercapai. Tidak ada percobaan ulang otomatis.",
-                      }
-                      stop(f"Discord HTTP {reply.status} saat {operation}. " + hints.get(reply.status, "Cek Discord sebelum mencoba lagi."))
-                  data = json.loads(reply.read())
-                  if not isinstance(data, dict):
-                      stop("Respons Discord tidak sesuai. Cek channel sebelum mencoba lagi.")
-                  return data
-              except (OSError, HTTPException, ValueError):
-                  stop("Respons Discord tidak dapat dipastikan. Cek channel sebelum mencoba lagi.")
-              finally:
-                  conn.close()
-
-          event = env("GITHUB_EVENT_NAME")
-          if event == "push":
-              mode = "cek"
-          elif event == "schedule" and env("AUTO_SEND").lower() == "true":
-              mode = "kirim"
-          elif event == "workflow_dispatch" and env("MODE") in ("cek", "kirim"):
-              mode = env("MODE")
-          else:
-              stop("Jadwal belum aktif atau mode tidak dikenal.")
-
-          token = re.sub(r"^Bot\s+", "", env("DISCORD_TOKEN"), flags=re.I)
-          bot_id, channel_id = env("BOT_ID"), env("CHANNEL_ID")
-          if not token:
-              stop("DISCORD_TOKEN kosong. Periksa Repository secrets di Settings > Secrets and variables > Actions.")
-          if not re.fullmatch(r"[A-Za-z0-9._-]+", token):
-              stop("Cek format DISCORD_TOKEN di Secrets. Gunakan token bot saja.")
-          if not snowflake(bot_id) or not snowflake(channel_id):
-              stop("BOT_ID dan CHANNEL_ID harus berupa ID angka.")
-          message = select_message()
-          if token in message:
-              stop("Isi pesan memuat token. Hapus dan segera reset token bot.")
-
-          me = discord("/users/@me")
-          if me.get("bot") is not True or me.get("id") != bot_id:
-              stop("Token tidak cocok dengan BOT_ID. Gunakan token bot yang dipilih. Pesan dibatalkan.")
-          channel = discord(f"/channels/{channel_id}")
-          if (channel.get("id") != channel_id or not snowflake(channel.get("guild_id"))
-                  or channel.get("type") not in (0, 5)):
-              stop("Pilih channel teks atau pengumuman di server Discord.")
-
-          # Tampilkan ID terverifikasi. Jangan menulis token atau isi pesan ke log.
-          schedule = "aktif" if env("AUTO_SEND").lower() == "true" else "nonaktif"
-          summary = [f"Bot `{bot_id}` · Channel `{channel_id}`", f"Jadwal 30 menit **{schedule}**."]
-          print("ID bot cocok. Channel bisa diakses.")
-          if mode == "cek":
-              summary.append("Pengecekan selesai tanpa mengirim. Hak kirim diuji lewat mode **kirim**.")
-          else:
-              # Discord memeriksa nonce yang sama dari bot yang sama selama beberapa menit.
-              key = (channel_id + "/" + message).encode()
-              result = discord(f"/channels/{channel_id}/messages", {
-                  "content": message,
-                  "allowed_mentions": {"parse": []},
-                  "flags": 4096,
-                  "nonce": hashlib.sha256(key).hexdigest()[:24],
-                  "enforce_nonce": True,
-              })
-              message_id = result.get("id")
-              if (not snowflake(message_id) or result.get("channel_id") != channel_id
-                      or (result.get("author") or {}).get("id") != bot_id):
-                  stop("Konfirmasi pesan tidak lengkap. Cek channel sebelum mengirim ulang.")
-              link = f"https://discord.com/channels/{channel['guild_id']}/{channel_id}/{message_id}"
-              summary.append(f"Discord mengonfirmasi pesan. [Buka pesan]({link})")
-              print("Pesan terkonfirmasi.")
-
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
-              report.write("\n\n".join(summary) + "\n")
-
-# MIT License
-# Copyright (c) 2023 Cosmic Rider
-
-# Permission is hereby granted, free of charge, to any person obtaining a copy of
-# this software and associated documentation files (the "Software"), to deal in
-# the Software without restriction, including without limitation the rights to
-# use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
-# of the Software, and to permit persons to whom the Software is furnished to do
-# so, subject to the following conditions:
-
-# The above copyright notice and this permission notice shall be included in all
-# copies or substantial portions of the Software.
-
-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-# SOFTWARE.
+client.run(os.environ["BOT_TOKEN"])
